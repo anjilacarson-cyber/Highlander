@@ -1,5 +1,6 @@
 
 import ctypes
+import random
 import shutil
 import subprocess
 import time
@@ -10,24 +11,39 @@ import pyautogui
 
 
 class VSCodeTyper:
-    """Visible typing into VS Code with scheduled coding pauses."""
-
     def __init__(
         self,
         characters_per_second=6,
-        pause_every_seconds=180,
-        pause_durations=(10, 5, 2),
+        break_interval_min=25,
+        break_interval_max=40,
+        break_duration_min=3,
+        break_duration_max=7,
     ):
         self.speed = max(1, min(100, int(characters_per_second)))
-        self.pause_every_seconds = max(30, int(pause_every_seconds))
-        self.pause_durations = tuple(max(1, int(x)) for x in pause_durations)
-        self.pause_index = 0
+
+        self.break_interval_min = max(1, int(break_interval_min))
+        self.break_interval_max = max(
+            self.break_interval_min, int(break_interval_max)
+        )
+
+        self.break_duration_min = max(1, int(break_duration_min))
+        self.break_duration_max = max(
+            self.break_duration_min, int(break_duration_max)
+        )
 
         self.stopped = False
         self.paused = False
+        self.status_callback = None
 
         pyautogui.PAUSE = 0
         pyautogui.FAILSAFE = True
+
+    def set_status_callback(self, callback):
+        self.status_callback = callback
+
+    def report_status(self, message):
+        if self.status_callback:
+            self.status_callback(message)
 
     @staticmethod
     def executable():
@@ -63,12 +79,15 @@ class VSCodeTyper:
 
     def pause(self):
         self.paused = True
+        self.report_status("Paused manually")
 
     def resume(self):
         self.paused = False
+        self.report_status("Resume requested")
 
     def stop(self):
         self.stopped = True
+        self.report_status("Stopping")
 
     @staticmethod
     def foreground_window():
@@ -77,12 +96,16 @@ class VSCodeTyper:
             hwnd = user32.GetForegroundWindow()
             length = user32.GetWindowTextLengthW(hwnd)
             buffer = ctypes.create_unicode_buffer(length + 1)
+
             user32.GetWindowTextW(hwnd, buffer, length + 1)
 
             pid = ctypes.c_ulong()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            user32.GetWindowThreadProcessId(
+                hwnd, ctypes.byref(pid)
+            )
 
             process_name = ""
+
             try:
                 process_name = psutil.Process(pid.value).name().lower()
             except (psutil.Error, OSError):
@@ -95,6 +118,7 @@ class VSCodeTyper:
 
     def target_is_active(self, filename):
         title, process_name = self.foreground_window()
+
         return (
             process_name == "code.exe"
             and Path(filename).name.lower() in title
@@ -107,59 +131,121 @@ class VSCodeTyper:
             if self.stopped:
                 return False
 
-            if self.target_is_active(filename):
+            if self.paused:
+                self.report_status("Paused manually")
+            elif self.target_is_active(filename):
                 return True
 
             time.sleep(0.25)
 
         return False
 
-    def wait_during_pause(self, duration, deadline):
-        end = time.monotonic() + duration
-
-        while time.monotonic() < end:
+    def wait_for_resume(self, deadline):
+        while self.paused:
             if self.stopped or time.monotonic() >= deadline:
                 return False
 
-            time.sleep(0.1)
+            self.report_status("Paused manually")
+            time.sleep(0.2)
 
-        return True
+        return not self.stopped
+
+    def wait_for_active_editor(self, filename, deadline):
+        while time.monotonic() < deadline:
+            if self.stopped:
+                return False
+
+            if self.paused:
+                if not self.wait_for_resume(deadline):
+                    return False
+                continue
+
+            if self.target_is_active(filename):
+                self.report_status("VS Code active — coding")
+                return True
+
+            self.report_status(
+                "Waiting — bring the target VS Code file into focus"
+            )
+
+            time.sleep(0.25)
+
+        return False
+
+    def scheduled_break(self, duration_minutes, deadline):
+        remaining = duration_minutes * 60
+        self.report_status("Scheduled break started")
+
+        while remaining > 0:
+            if self.stopped or time.monotonic() >= deadline:
+                return False
+
+            if self.paused:
+                if not self.wait_for_resume(deadline):
+                    return False
+                continue
+
+            self.report_status(
+                f"Scheduled break — {remaining // 60:02d}:"
+                f"{remaining % 60:02d} remaining"
+            )
+
+            started = time.monotonic()
+            time.sleep(1)
+            elapsed = time.monotonic() - started
+
+            if not self.paused:
+                remaining -= elapsed
+
+        self.report_status("Scheduled break finished")
+        return not self.stopped
 
     def type_text(self, content, filename, deadline, progress=None):
         interval = 1.0 / self.speed
-        last_auto_pause = time.monotonic()
+
+        next_break_at = (
+            time.monotonic()
+            + random.randint(
+                self.break_interval_min,
+                self.break_interval_max,
+            ) * 60
+        )
 
         for index, character in enumerate(content):
             if self.stopped or time.monotonic() >= deadline:
                 return False
 
-            while self.paused or not self.target_is_active(filename):
-                if self.stopped or time.monotonic() >= deadline:
-                    return False
-                time.sleep(0.2)
-
-            # Scheduled pauses during the actual coding session.
-            if (
-                time.monotonic() - last_auto_pause
-                >= self.pause_every_seconds
-            ):
-                duration = self.pause_durations[
-                    self.pause_index % len(self.pause_durations)
-                ]
-                self.pause_index += 1
-
-                if not self.wait_during_pause(duration, deadline):
+            if self.paused:
+                if not self.wait_for_resume(deadline):
                     return False
 
-                last_auto_pause = time.monotonic()
+            if not self.target_is_active(filename):
+                if not self.wait_for_active_editor(filename, deadline):
+                    return False
 
-                if not self.target_is_active(filename):
+            if time.monotonic() >= next_break_at:
+                duration = random.randint(
+                    self.break_duration_min,
+                    self.break_duration_max,
+                )
+
+                if not self.scheduled_break(duration, deadline):
+                    return False
+
+                next_break_at = (
+                    time.monotonic()
+                    + random.randint(
+                        self.break_interval_min,
+                        self.break_interval_max,
+                    ) * 60
+                )
+
+                if not self.wait_for_active_editor(filename, deadline):
                     return False
 
             if character == "\r":
                 continue
-
-            if character == "\n":
+            elif character == "\n":
                 pyautogui.press("enter")
             elif character == "\t":
                 pyautogui.press("tab")
@@ -180,6 +266,7 @@ class VSCodeTyper:
             return False
 
         pyautogui.hotkey("ctrl", "s")
+        self.report_status("File saved")
         return True
 
     def type_file(self, file_path, content, deadline, progress=None):
