@@ -1,0 +1,12 @@
+.venv/
+build/
+dist/
+release/
+__pycache__/
+*.py[cod]
+*.log
+.env
+.env.*
+!.env.example
+
+highlander_source.txt
