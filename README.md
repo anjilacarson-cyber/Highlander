@@ -2,6 +2,17 @@
 
 Highlander is a Windows desktop AI coding assistant that uses Google Gemini to generate code changes and type them visibly into Visual Studio Code.
 
+## Download Highlander for Windows
+
+Download the latest published Windows installer from the official
+[Highlander Releases page](https://github.com/anjilacarson-cyber/Highlander/releases/latest).
+The direct installer download is
+[Highlander-Setup.exe](https://github.com/anjilacarson-cyber/Highlander/releases/latest/download/Highlander-Setup.exe).
+
+The desktop app checks GitHub Releases for newer versions at startup and
+also provides a **Check for Updates** button. When an update is available,
+it opens the official release page so you can review and install it.
+
 ## Current status
 
 Integration build — testing and verification are still required. This is not a verified production release.
@@ -48,7 +59,7 @@ Integration build — testing and verification are still required. This is not a
 
 ## Windows installer
 
-A Windows installer will be published in the GitHub Releases section after further testing.
+Windows installers are published through the GitHub Actions release workflow when a version tag such as `v1.0.1` is pushed. See the [latest release](https://github.com/anjilacarson-cyber/Highlander/releases/latest).
 
 ## License
 
