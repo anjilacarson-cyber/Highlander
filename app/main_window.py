@@ -19,6 +19,8 @@ from agent.gemini_client import get_api_key, get_model, save_api_key
 from agent.coding_engine import generate_changes
 from agent.file_manager import validate_path, backup_file
 from integrations.vscode_typing import VSCodeTyper
+from app.version import APP_VERSION
+from app.updater import UpdateChecker
 
 
 class CodingWorker(QThread):
@@ -378,6 +380,8 @@ class HighlanderWindow(QMainWindow):
 
         self.project_path = None
         self.worker = None
+        self.update_checker = None
+        self.latest_release_url = None
 
         self.setWindowTitle(
             "Highlander | AI Coding Workspace"
@@ -462,6 +466,8 @@ class HighlanderWindow(QMainWindow):
         )
 
         self.update_connection_status()
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(1800, self.check_for_updates)
 
     def panel(self):
 
@@ -500,6 +506,14 @@ class HighlanderWindow(QMainWindow):
         settings.clicked.connect(self.open_settings)
 
         top.addWidget(settings)
+
+        self.version_label = QLabel(f"Version {APP_VERSION}")
+        self.version_label.setStyleSheet("color:#8D9AAA; padding-left:8px;")
+        top.addWidget(self.version_label)
+
+        self.update_button = QPushButton("Check for Updates")
+        self.update_button.clicked.connect(self.check_for_updates)
+        top.addWidget(self.update_button)
 
         main.addLayout(top)
 
@@ -718,6 +732,47 @@ class HighlanderWindow(QMainWindow):
 
         self.setCentralWidget(root)
 
+    def check_for_updates(self):
+        if self.update_checker and self.update_checker.isRunning():
+            return
+
+        self.update_button.setEnabled(False)
+        self.update_button.setText("Checking...")
+        self.update_checker = UpdateChecker()
+        self.update_checker.update_available.connect(self.on_update_available)
+        self.update_checker.up_to_date.connect(self.on_up_to_date)
+        self.update_checker.check_failed.connect(self.on_update_check_failed)
+        self.update_checker.finished.connect(self.update_check_finished)
+        self.update_checker.start()
+
+    def on_update_available(self, version, release_url):
+        self.latest_release_url = release_url
+        self.version_label.setText(f"Update available: {version}")
+        self.version_label.setStyleSheet("color:#20C985; font-weight:bold;")
+        answer = QMessageBox.question(
+            self,
+            "Highlander update available",
+            f"Highlander {version} is available. You are using {APP_VERSION}.\n\nOpen the official release page to download and install the update?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+            QDesktopServices.openUrl(QUrl(release_url))
+
+    def on_up_to_date(self, version):
+        self.version_label.setText(f"Up to date · {APP_VERSION}")
+        self.version_label.setStyleSheet("color:#20C985;")
+
+    def on_update_check_failed(self, message):
+        self.version_label.setText(f"Version {APP_VERSION} · update check unavailable")
+        self.version_label.setStyleSheet("color:#E0A34A;")
+        self.chat.append("HIGHLANDER: Update check unavailable: " + message)
+
+    def update_check_finished(self):
+        self.update_button.setEnabled(True)
+        self.update_button.setText("Check for Updates")
     def update_connection_status(self):
 
         if get_api_key():
