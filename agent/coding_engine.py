@@ -1,8 +1,7 @@
 import json
 from pathlib import Path
 
-from google import genai
-from agent.gemini_client import get_api_key, get_model
+from agent.gemini_client import get_api_key, generate_response
 
 IGNORED_DIRS = {
     ".git", ".venv", "venv", "__pycache__",
@@ -91,15 +90,7 @@ Return ONLY valid JSON:
 }}
 If no safe useful change remains, return an empty changes array.
 """
-    with genai.Client(api_key=api_key) as client:
-        response = client.models.generate_content(
-            model=get_model(),
-            contents=prompt
-        )
-    if not response.text:
-        raise RuntimeError("Gemini returned an empty coding response.")
-
-    raw = response.text.strip()
+    raw = generate_response(prompt)
     if raw.startswith("```"):
         raw = raw.split("\n", 1)[-1]
         raw = raw.rsplit("```", 1)[0].strip()

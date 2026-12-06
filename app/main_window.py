@@ -2,23 +2,67 @@
 import sys
 import time
 import subprocess
+import ctypes
+from ctypes import wintypes
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, Signal, QSettings
+from PySide6.QtCore import Qt, QThread, Signal, QSettings, QAbstractNativeEventFilter
 from PySide6.QtGui import QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QTextEdit, QTreeWidget, QTreeWidgetItem,
     QFrame, QSplitter, QProgressBar, QFileDialog, QDialog,
-    QLineEdit, QCheckBox, QMessageBox, QFormLayout, QSpinBox
+    QLineEdit, QCheckBox, QMessageBox, QFormLayout, QSpinBox,
+    QTabWidget, QComboBox
 )
 
-from google import genai
-
-from agent.gemini_client import get_api_key, get_model, save_api_key
+from agent.gemini_client import (
+    get_api_key, get_model, save_api_key, save_model,
+    list_available_models, test_connection,
+)
 from agent.coding_engine import generate_changes
 from agent.file_manager import validate_path, backup_file
 from integrations.vscode_typing import VSCodeTyper
+from integrations.spreadsheet_engine import (
+    generate_workbook_actions,
+    apply_workbook_actions,
+    SpreadsheetTyper,
+)
+
+
+class GlobalF8Filter(QAbstractNativeEventFilter):
+    """Receives the registered F8 hotkey even when another app is active."""
+
+    HOTKEY_ID = 0x4849
+    WM_HOTKEY = 0x0312
+
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    def nativeEventFilter(self, event_type, message):
+        try:
+            address = int(message)
+            if not address:
+                return False, 0
+
+            msg = ctypes.cast(
+                address,
+                ctypes.POINTER(wintypes.MSG),
+            ).contents
+
+            if (
+                msg.message == self.WM_HOTKEY
+                and int(msg.wParam) == self.HOTKEY_ID
+            ):
+                self.callback()
+                return True, 0
+
+        except Exception:
+            # Ignore unrelated native messages; Qt must continue processing them.
+            pass
+
+        return False, 0
 
 
 class CodingWorker(QThread):
@@ -65,6 +109,15 @@ class CodingWorker(QThread):
     def stop(self):
         self.typer.stop()
 
+    def wait_if_paused(self, deadline):
+        """Block the worker while paused without freezing the GUI thread."""
+        if self.typer.stopped:
+            return False
+        if self.typer.paused:
+            self.status.emit("Paused — waiting for RESUME")
+            return self.typer.wait_for_resume(deadline)
+        return not self.typer.stopped and time.monotonic() < deadline
+
     def run(self):
         started = time.monotonic()
         deadline = started + self.duration_hours * 3600
@@ -85,6 +138,9 @@ class CodingWorker(QThread):
             self.status.emit("Gemini is planning the first coding task")
 
             while not self.typer.stopped and time.monotonic() < deadline:
+
+                if not self.wait_if_paused(deadline):
+                    break
 
                 iteration += 1
 
@@ -109,6 +165,11 @@ class CodingWorker(QThread):
                     previous_summary
                 )
 
+                # A pause pressed during Gemini planning takes effect here,
+                # as soon as the current network request has returned.
+                if not self.wait_if_paused(deadline):
+                    break
+
                 summary = result.get(
                     "summary",
                     "Coding update received."
@@ -130,7 +191,7 @@ class CodingWorker(QThread):
 
                 for proposal in proposals:
 
-                    if self.typer.stopped or time.monotonic() >= deadline:
+                    if not self.wait_if_paused(deadline):
                         break
 
                     target = validate_path(
@@ -231,144 +292,318 @@ class CodingWorker(QThread):
             )
 
         except Exception as error:
+            try:
+                import pyautogui
+                if isinstance(error, pyautogui.FailSafeException):
+                    self.typer.stop()
+                    self.failed.emit(
+                        "PyAutoGUI safety stop was triggered. "
+                        "The coding session has stopped safely. "
+                        "Move the pointer away from the screen corner before starting again."
+                    )
+                    return
+            except Exception:
+                pass
+            self.failed.emit(str(error))
+
+
+
+class SpreadsheetWorker(QThread):
+    log = Signal(str)
+    status = Signal(str)
+    progress = Signal(int)
+    completed = Signal(str)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        workbook_path,
+        instruction,
+        speed=6,
+        duration_hours=1,
+        break_interval_min=25,
+        break_interval_max=40,
+        break_duration_min=3,
+        break_duration_max=7,
+    ):
+        super().__init__()
+        self.workbook_path = str(workbook_path)
+        self.instruction = instruction
+        self.duration_hours = max(1, int(duration_hours))
+        self.typer = SpreadsheetTyper(
+            app="Excel",
+            characters_per_second=speed,
+            break_interval_min=break_interval_min,
+            break_interval_max=break_interval_max,
+            break_duration_min=break_duration_min,
+            break_duration_max=break_duration_max,
+        )
+        self.typer.set_status_callback(self.status.emit)
+
+    def pause(self):
+        self.typer.pause()
+
+    def resume(self):
+        self.typer.resume()
+
+    def stop(self):
+        self.typer.stop()
+
+    def wait_if_paused(self, deadline):
+        while self.typer.paused and not self.typer.stopped and time.monotonic() < deadline:
+            self.status.emit("Spreadsheet paused — waiting for RESUME")
+            self.typer._pause_event.wait(0.5)
+        return not self.typer.stopped and time.monotonic() < deadline
+
+    def run(self):
+        started = time.monotonic()
+        deadline = started + self.duration_hours * 3600
+        try:
+            from openpyxl import Workbook
+            workbook_file = Path(self.workbook_path).expanduser().resolve()
+            workbook_file.parent.mkdir(parents=True, exist_ok=True)
+            if not workbook_file.exists():
+                Workbook().save(workbook_file)
+                self.log.emit(f"Created blank workbook: {workbook_file}")
+
+            if workbook_file.is_dir() or workbook_file.suffix.lower() != ".xlsx":
+                raise ValueError("Select a valid .xlsx workbook file.")
+
+            self.status.emit("Gemini is analysing the workbook...")
+            self.log.emit(f"Runtime limit: {self.duration_hours} hour(s).")
+            self.log.emit(f"Visible cell-entry speed: {self.typer.speed} characters per second.")
+            self.log.emit("Reading workbook structure and sample data.")
+
+            plan = generate_workbook_actions(self.workbook_path, self.instruction)
+            if not self.wait_if_paused(deadline):
+                self.completed.emit("Spreadsheet task stopped or runtime limit reached after Gemini planning.")
+                return
+            if time.monotonic() >= deadline:
+                self.completed.emit("Spreadsheet runtime limit reached before workbook changes began.")
+                return
+
+            actions = plan.get("actions", [])
+            self.log.emit("Gemini plan: " + plan.get("summary", "Spreadsheet plan prepared."))
+            if not actions:
+                self.completed.emit("No workbook changes were requested by the generated plan.")
+                return
+
+            setup_actions = [a for a in actions if a.get("type") in ("add_sheet", "format_range")]
+            cell_actions = []
+            for action in actions:
+                kind = action.get("type")
+                if kind == "set_cell":
+                    cell_actions.append(action)
+                elif kind == "set_formula":
+                    cell_actions.append({
+                        "type": "formula", "sheet": action.get("sheet"),
+                        "cell": action.get("cell"), "formula": action.get("formula")
+                    })
+                elif kind == "write_table":
+                    cell_actions.append({
+                        "type": "write_range", "sheet": action.get("sheet"),
+                        "range": action.get("start_cell", "A1"),
+                        "values": action.get("values", [])
+                    })
+                elif kind not in ("add_sheet", "format_range"):
+                    raise ValueError(f"Unsupported spreadsheet action: {kind}")
+
+            if not self.wait_if_paused(deadline):
+                self.completed.emit("Spreadsheet task stopped or runtime limit reached before workbook setup.")
+                return
+
+            setup_result = apply_workbook_actions(self.workbook_path, setup_actions)
+            for message in setup_result.get("messages", []):
+                self.log.emit(message)
+            if setup_result.get("backup"):
+                self.log.emit("Backup created: " + setup_result["backup"])
+
+            if self.typer.stopped:
+                self.completed.emit("Spreadsheet task stopped after workbook setup.")
+                return
+            if time.monotonic() >= deadline:
+                self.completed.emit("Spreadsheet runtime limit reached after workbook setup.")
+                return
+
+            # Launch a visible spreadsheet program even if the plan only changes formatting.
+            try:
+                self.typer.find_executable("Excel")
+                self.typer.app = "Excel"
+            except FileNotFoundError:
+                try:
+                    self.typer.find_executable("WPS")
+                    self.typer.app = "WPS"
+                except FileNotFoundError:
+                    self.typer.app = "DEFAULT"
+
+            self.log.emit(f"Opening workbook visibly using {self.typer.app}...")
+            self.typer.open_workbook(self.workbook_path)
+
+            if not cell_actions:
+                self.completed.emit(
+                    f"Workbook structure and formatting updated and opened. Workbook: {self.workbook_path}"
+                )
+                return
+
+            if not self.typer.wait_until_ready(self.workbook_path, deadline):
+                if self.typer.stopped:
+                    self.completed.emit("Spreadsheet task stopped before visible entry.")
+                elif time.monotonic() >= deadline:
+                    self.completed.emit("Spreadsheet runtime limit reached while waiting for the workbook.")
+                else:
+                    raise RuntimeError(
+                        "Highlander opened the workbook but could not confirm its window is active. "
+                        "Bring the selected workbook to the foreground and try again."
+                    )
+                return
+
+            self.log.emit(
+                f"Visible cell entry started at {self.typer.speed} characters/second. "
+                "Keep the workbook in the foreground. F8 pauses/resumes."
+            )
+            success = self.typer.type_actions(
+                cell_actions,
+                self.workbook_path,
+                deadline,
+                progress=self.progress.emit,
+            )
+            if not success:
+                self.typer.save_if_active(self.workbook_path)
+                if self.typer.stopped:
+                    reason = "Stopped by user"
+                else:
+                    reason = "Runtime limit reached"
+                self.completed.emit(
+                    f"{reason}. Any entered data was saved when the workbook remained active. "
+                    f"Workbook: {self.workbook_path}"
+                )
+                return
+
+            self.progress.emit(100)
+            elapsed = int((time.monotonic() - started) / 60)
+            self.completed.emit(
+                f"Spreadsheet updated and saved. {len(actions)} planned operation(s) processed. "
+                f"Runtime: {elapsed} minute(s). Workbook: {self.workbook_path}"
+            )
+        except Exception as error:
             self.failed.emit(str(error))
 
 
 class GeminiSettingsDialog(QDialog):
-
     def __init__(self, parent=None):
         super().__init__(parent)
-
         self.setWindowTitle("Highlander | Gemini Setup")
-        self.setMinimumWidth(480)
-
+        self.setMinimumWidth(560)
         layout = QVBoxLayout(self)
-
         heading = QLabel("GEMINI CONFIGURATION")
-        heading.setStyleSheet(
-            "font-size: 18px; font-weight: bold;"
-        )
-
+        heading.setStyleSheet("font-size: 18px; font-weight: bold;")
         layout.addWidget(heading)
 
         form = QFormLayout()
-
         self.key = QLineEdit(get_api_key() or "")
-        self.key.setEchoMode(
-            QLineEdit.EchoMode.Password
-        )
-        self.key.setPlaceholderText(
-            "Paste your Gemini API key"
-        )
-
+        self.key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key.setPlaceholderText("Paste your Gemini API key")
         self.show_key = QCheckBox("Show API key")
-
         self.show_key.toggled.connect(
             lambda visible: self.key.setEchoMode(
-                QLineEdit.EchoMode.Normal
-                if visible
-                else QLineEdit.EchoMode.Password
+                QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password
             )
         )
-
         key_box = QVBoxLayout()
         key_box.addWidget(self.key)
         key_box.addWidget(self.show_key)
-
         form.addRow("API key:", key_box)
 
-        self.model = QLineEdit(get_model())
-        self.model.setPlaceholderText(
-            "Gemini model name"
-        )
-
-        form.addRow("Model:", self.model)
-
+        self.model = QComboBox()
+        self.model.setEditable(True)
+        self.model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.model.addItem(get_model())
+        self.model.setCurrentText(get_model())
+        self.model.setToolTip("Choose a model returned by your API key, or enter a model ID manually.")
+        form.addRow("Gemini model:", self.model)
         layout.addLayout(form)
 
+        model_row = QHBoxLayout()
+        self.refresh_button = QPushButton("Refresh Available Models")
+        self.refresh_button.clicked.connect(self.refresh_models)
+        model_row.addWidget(self.refresh_button)
+        self.test_button = QPushButton("Test Selected Model")
+        self.test_button.clicked.connect(self.test_connection)
+        model_row.addWidget(self.test_button)
+        layout.addLayout(model_row)
+
         self.status = QLabel(
-            "Your API key is stored in Windows Credential Manager."
+            "Models are loaded from Google's API using your key. Test the selected model before saving."
         )
         self.status.setWordWrap(True)
-
         layout.addWidget(self.status)
 
         buttons = QHBoxLayout()
-
-        test = QPushButton("Test Connection")
         save = QPushButton("Save")
         cancel = QPushButton("Cancel")
-
-        test.clicked.connect(self.test_connection)
         save.clicked.connect(self.save)
         cancel.clicked.connect(self.reject)
-
-        buttons.addWidget(test)
         buttons.addWidget(save)
         buttons.addWidget(cancel)
-
         layout.addLayout(buttons)
 
-    def test_connection(self):
-
+    def refresh_models(self):
         key = self.key.text().strip()
-        model = self.model.text().strip()
-
-        if not key or not model:
-            self.status.setText(
-                "Enter both the API key and model."
-            )
+        if not key:
+            self.status.setText("Enter your Gemini API key first.")
             return
-
+        self.refresh_button.setEnabled(False)
+        self.status.setText("Checking models available to this API key...")
+        QApplication.processEvents()
         try:
+            current = self.model.currentText().strip()
+            models = list_available_models(key)
+            self.model.clear()
+            if current and current not in models:
+                self.model.addItem(current)
+            self.model.addItems(models)
+            if current:
+                self.model.setCurrentText(current)
+            elif models:
+                self.model.setCurrentIndex(0)
             self.status.setText(
-                "Testing Gemini connection..."
+                f"Found {len(models)} model(s) available for generateContent with this key. "
+                "Select one and test it. Availability does not guarantee freedom from temporary overload."
             )
-
-            QApplication.processEvents()
-
-            with genai.Client(api_key=key) as client:
-                response = client.models.generate_content(
-                    model=model,
-                    contents="Reply with exactly: HIGHLANDER CONNECTED"
-                )
-
-            self.status.setText(
-                response.text.strip()
-                if response.text
-                else "Empty response."
-            )
-
         except Exception as exc:
-            self.status.setText(
-                "Connection failed: " + str(exc)
-            )
+            self.status.setText("Could not refresh models: " + str(exc))
+        finally:
+            self.refresh_button.setEnabled(True)
+
+    def test_connection(self):
+        key = self.key.text().strip()
+        model = self.model.currentText().strip()
+        if not key or not model:
+            self.status.setText("Enter an API key and select a model.")
+            return
+        self.test_button.setEnabled(False)
+        self.status.setText(f"Testing {model}...")
+        QApplication.processEvents()
+        try:
+            response = test_connection(key, model)
+            self.status.setText(f"Connected successfully with {model}: {response}")
+        except Exception as exc:
+            self.status.setText("Connection failed: " + str(exc))
+        finally:
+            self.test_button.setEnabled(True)
 
     def save(self):
-
         key = self.key.text().strip()
-        model = self.model.text().strip()
-
+        model = self.model.currentText().strip()
         if not key or not model:
-            self.status.setText(
-                "API key and model are required."
-            )
+            self.status.setText("API key and model are required.")
             return
-
         try:
             save_api_key(key)
-
-            QSettings(
-                "Highlander",
-                "Highlander"
-            ).setValue("gemini_model", model)
-
+            save_model(model)
             self.accept()
-
         except Exception as exc:
-            self.status.setText(
-                "Could not save settings: " + str(exc)
-            )
+            self.status.setText("Could not save settings: " + str(exc))
 
 
 class HighlanderWindow(QMainWindow):
@@ -378,9 +613,10 @@ class HighlanderWindow(QMainWindow):
 
         self.project_path = None
         self.worker = None
+        self.spreadsheet_worker = None
 
         self.setWindowTitle(
-            "Highlander | AI Coding Workspace"
+            "Highlander | AI Workspace"
         )
 
         self.resize(1450, 900)
@@ -452,14 +688,65 @@ class HighlanderWindow(QMainWindow):
 
         self.build_interface()
 
+        # In-app shortcuts remain available if Windows cannot register F8 globally.
         self.pause_shortcut = QShortcut(
             QKeySequence("Ctrl+Shift+P"),
-            self
+            self,
         )
+        self.pause_shortcut.setContext(Qt.ApplicationShortcut)
+        self.pause_shortcut.activated.connect(self.toggle_pause_session)
 
-        self.pause_shortcut.activated.connect(
-            self.toggle_pause_session
+        self.f8_fallback_shortcut = QShortcut(
+            QKeySequence("F8"),
+            self,
         )
+        self.f8_fallback_shortcut.setContext(Qt.ApplicationShortcut)
+        self.f8_fallback_shortcut.activated.connect(self.toggle_pause_session)
+        self.f8_fallback_shortcut.setEnabled(sys.platform != "win32")
+
+        # Register F8 globally so it also works while VS Code is in front.
+        self.global_f8_filter = GlobalF8Filter(self.toggle_pause_session)
+        self.global_f8_registered = False
+
+        if sys.platform == "win32":
+            app = QApplication.instance()
+            app.installNativeEventFilter(self.global_f8_filter)
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.RegisterHotKey.restype = wintypes.BOOL
+            user32.RegisterHotKey.argtypes = [
+                wintypes.HWND,
+                ctypes.c_int,
+                wintypes.UINT,
+                wintypes.UINT,
+            ]
+
+            MOD_NOREPEAT = 0x4000
+            VK_F8 = 0x77
+
+            self.global_f8_registered = bool(
+                user32.RegisterHotKey(
+                    None,
+                    GlobalF8Filter.HOTKEY_ID,
+                    MOD_NOREPEAT,
+                    VK_F8,
+                )
+            )
+            self.f8_fallback_shortcut.setEnabled(
+                not self.global_f8_registered
+            )
+
+            if not self.global_f8_registered:
+                error_code = ctypes.get_last_error()
+                self.f8_fallback_shortcut.setEnabled(True)
+                QMessageBox.warning(
+                    self,
+                    "Global F8 unavailable",
+                    "Windows could not reserve F8 globally. "
+                    f"Windows error code: {error_code}. "
+                    "F8 will work only while Highlander is active. "
+                    "Use Ctrl+Shift+P or the PAUSE/RESUME buttons otherwise.",
+                )
 
         self.update_connection_status()
 
@@ -484,7 +771,7 @@ class HighlanderWindow(QMainWindow):
         brand.setObjectName("heading")
 
         subtitle = QLabel(
-            "AI SOFTWARE DEVELOPMENT WORKSPACE"
+            "AI DEVELOPMENT WORKSPACE"
         )
         subtitle.setStyleSheet("color:#8D9AAA;")
 
@@ -707,16 +994,312 @@ class HighlanderWindow(QMainWindow):
 
         splitter.setSizes([270, 510, 470])
 
-        main.addWidget(splitter, 1)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(True)
+
+        coding_page = QWidget()
+        coding_layout = QVBoxLayout(coding_page)
+        coding_layout.setContentsMargins(0, 0, 0, 0)
+        coding_layout.addWidget(splitter)
+
+        self.tabs.addTab(coding_page, "VS Code Coding")
+
+        spreadsheet_page = self.build_spreadsheet_page()
+        self.tabs.addTab(spreadsheet_page, "Spreadsheet Mode")
+
+        main.addWidget(self.tabs, 1)
 
         footer = QLabel(
-            "Highlander | Gemini-powered visible coding workspace"
+            "Highlander | Gemini-powered coding and spreadsheet workspace | "
+            "F8: Global pause/resume"
         )
         footer.setStyleSheet("color:#718096;")
 
         main.addWidget(footer)
 
         self.setCentralWidget(root)
+
+    def build_spreadsheet_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(12)
+
+        heading = QLabel("SPREADSHEET MODE")
+        heading.setObjectName("heading")
+        layout.addWidget(heading)
+
+        description = QLabel(
+            "Create and update .xlsx workbooks with Gemini. Highlander opens "
+            "Excel or WPS and visibly enters cell contents at your selected "
+            "typing speed. Formatting and workbook setup are applied safely "
+            "before visible entry. F8 pauses or resumes the task."
+        )
+        description.setWordWrap(True)
+        description.setStyleSheet("color:#9AA7B7;")
+        layout.addWidget(description)
+
+        file_row = QHBoxLayout()
+        self.workbook_path_input = QLineEdit()
+        self.workbook_path_input.setReadOnly(True)
+        self.workbook_path_input.setPlaceholderText(
+            "Choose an existing .xlsx workbook or create a new one..."
+        )
+        file_row.addWidget(self.workbook_path_input, 1)
+
+        open_workbook_button = QPushButton("Open Workbook")
+        open_workbook_button.clicked.connect(self.select_workbook)
+        file_row.addWidget(open_workbook_button)
+
+        new_workbook_button = QPushButton("New Workbook")
+        new_workbook_button.clicked.connect(self.create_workbook_path)
+        file_row.addWidget(new_workbook_button)
+
+        layout.addLayout(file_row)
+
+        prompt_label = QLabel("WHAT SHOULD HIGHLANDER DO?")
+        prompt_label.setStyleSheet("font-weight:bold;color:#DCE4EF;")
+        layout.addWidget(prompt_label)
+
+        self.spreadsheet_prompt = QTextEdit()
+        self.spreadsheet_prompt.setMinimumHeight(105)
+        self.spreadsheet_prompt.setPlaceholderText(
+            "Example: Create a monthly sales tracker with columns for date, "
+            "product, quantity, unit price and total. Add formulas, format "
+            "the heading row and create a sales chart."
+        )
+        layout.addWidget(self.spreadsheet_prompt)
+
+        settings_form = QFormLayout()
+        self.spreadsheet_speed = QSpinBox()
+        self.spreadsheet_speed.setRange(1, 100)
+        self.spreadsheet_speed.setValue(6)
+        self.spreadsheet_speed.setSuffix(" characters/sec")
+        settings_form.addRow("Visible typing speed:", self.spreadsheet_speed)
+
+        self.spreadsheet_duration = QSpinBox()
+        self.spreadsheet_duration.setRange(1, 24)
+        self.spreadsheet_duration.setValue(1)
+        self.spreadsheet_duration.setSuffix(" hour(s)")
+        settings_form.addRow("Maximum running time:", self.spreadsheet_duration)
+        layout.addLayout(settings_form)
+
+        action_row = QHBoxLayout()
+
+        self.spreadsheet_run_button = QPushButton("RUN SPREADSHEET TASK")
+        self.spreadsheet_run_button.setObjectName("start")
+        self.spreadsheet_run_button.clicked.connect(
+            self.start_spreadsheet_task
+        )
+        action_row.addWidget(self.spreadsheet_run_button)
+
+        self.spreadsheet_status = QLabel("Ready for spreadsheet instructions")
+        self.spreadsheet_status.setStyleSheet("color:#20C985;")
+        action_row.addWidget(self.spreadsheet_status, 1)
+
+        layout.addLayout(action_row)
+
+        spreadsheet_controls = QHBoxLayout()
+        self.spreadsheet_pause_button = QPushButton("PAUSE")
+        self.spreadsheet_pause_button.setEnabled(False)
+        self.spreadsheet_pause_button.clicked.connect(self.pause_session)
+        self.spreadsheet_resume_button = QPushButton("RESUME")
+        self.spreadsheet_resume_button.setEnabled(False)
+        self.spreadsheet_resume_button.clicked.connect(self.resume_session)
+        self.spreadsheet_stop_button = QPushButton("STOP")
+        self.spreadsheet_stop_button.setObjectName("stop")
+        self.spreadsheet_stop_button.setEnabled(False)
+        self.spreadsheet_stop_button.clicked.connect(self.stop_session)
+        spreadsheet_controls.addWidget(self.spreadsheet_pause_button)
+        spreadsheet_controls.addWidget(self.spreadsheet_resume_button)
+        spreadsheet_controls.addWidget(self.spreadsheet_stop_button)
+        layout.addLayout(spreadsheet_controls)
+
+        self.spreadsheet_progress = QProgressBar()
+        self.spreadsheet_progress.setRange(0, 100)
+        self.spreadsheet_progress.setValue(0)
+        layout.addWidget(self.spreadsheet_progress)
+
+        output_label = QLabel("ACTIVITY AND RESULTS")
+        output_label.setStyleSheet("font-weight:bold;color:#DCE4EF;")
+        layout.addWidget(output_label)
+
+        self.spreadsheet_output = QTextEdit()
+        self.spreadsheet_output.setReadOnly(True)
+        self.spreadsheet_output.setPlaceholderText(
+            "Workbook analysis, operations, backup location and results "
+            "will appear here."
+        )
+        layout.addWidget(self.spreadsheet_output, 1)
+
+        note = QLabel(
+            "Supported format: .xlsx. Formulas are written into the workbook; "
+            "Excel or another compatible spreadsheet app calculates them "
+            "when the file is opened."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#718096;")
+        layout.addWidget(note)
+
+        return page
+
+    def select_workbook(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Excel Workbook",
+            str(Path.home()),
+            "Excel Workbook (*.xlsx)",
+        )
+        if path:
+            self.workbook_path_input.setText(path)
+            self.spreadsheet_output.append(
+                "Selected workbook: " + path
+            )
+
+    def create_workbook_path(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Create Excel Workbook",
+            str(Path.home() / "Documents" / "Highlander-Workbook.xlsx"),
+            "Excel Workbook (*.xlsx)",
+        )
+        if path:
+            if not path.lower().endswith(".xlsx"):
+                path += ".xlsx"
+            self.workbook_path_input.setText(path)
+            self.spreadsheet_output.append(
+                "New workbook will be created at: " + path
+            )
+
+    def start_spreadsheet_task(self):
+        if self.spreadsheet_worker and self.spreadsheet_worker.isRunning():
+            QMessageBox.information(
+                self,
+                "Spreadsheet task active",
+                "A spreadsheet task is already running.",
+            )
+            return
+
+        if self.worker and self.worker.isRunning():
+            QMessageBox.information(
+                self,
+                "Coding session active",
+                "Wait for the VS Code coding session to finish first.",
+            )
+            return
+
+        workbook_path = self.workbook_path_input.text().strip()
+        instruction = self.spreadsheet_prompt.toPlainText().strip()
+
+        if not workbook_path:
+            QMessageBox.warning(
+                self,
+                "Workbook required",
+                "Choose an existing workbook or create a new workbook first.",
+            )
+            return
+
+        if not workbook_path.lower().endswith(".xlsx"):
+            QMessageBox.warning(
+                self,
+                "Unsupported workbook",
+                "Spreadsheet Mode currently supports .xlsx files only.",
+            )
+            return
+
+        if not instruction:
+            QMessageBox.warning(
+                self,
+                "Instruction required",
+                "Describe the spreadsheet task first.",
+            )
+            return
+
+        if not get_api_key():
+            QMessageBox.warning(
+                self,
+                "Gemini setup required",
+                "Configure your Gemini API key first.",
+            )
+            return
+
+        self.spreadsheet_run_button.setEnabled(False)
+        self.spreadsheet_speed.setEnabled(False)
+        self.spreadsheet_duration.setEnabled(False)
+        self.set_session_controls_enabled(False)
+        self.spreadsheet_pause_button.setEnabled(True)
+        self.spreadsheet_resume_button.setEnabled(False)
+        self.spreadsheet_stop_button.setEnabled(True)
+        self.spreadsheet_progress.setValue(0)
+        self.spreadsheet_status.setText("Starting spreadsheet task...")
+        self.spreadsheet_output.append(
+            "\\nYOU: " + instruction
+        )
+        self.spreadsheet_output.append(
+            "HIGHLANDER: Preparing spreadsheet operations..."
+        )
+        self.spreadsheet_output.append(
+            f"Settings: {self.spreadsheet_speed.value()} characters/sec; "
+            f"maximum runtime {self.spreadsheet_duration.value()} hour(s)."
+        )
+
+        self.spreadsheet_worker = SpreadsheetWorker(
+            workbook_path,
+            instruction,
+            self.spreadsheet_speed.value(),
+            self.spreadsheet_duration.value(),
+            self.break_interval_min.value(),
+            self.break_interval_max.value(),
+            self.break_duration_min.value(),
+            self.break_duration_max.value(),
+        )
+        self.spreadsheet_worker.log.connect(
+            self.spreadsheet_output.append
+        )
+        self.spreadsheet_worker.status.connect(
+            self.spreadsheet_status.setText
+        )
+        self.spreadsheet_worker.progress.connect(
+            self.spreadsheet_progress.setValue
+        )
+        self.spreadsheet_worker.completed.connect(
+            self.spreadsheet_task_completed
+        )
+        self.spreadsheet_worker.failed.connect(
+            self.spreadsheet_task_failed
+        )
+        self.spreadsheet_worker.finished.connect(
+            self.spreadsheet_worker_finished
+        )
+        self.spreadsheet_worker.start()
+
+    def spreadsheet_task_completed(self, message):
+        self.spreadsheet_status.setText("Spreadsheet task completed")
+        self.spreadsheet_output.append("HIGHLANDER: " + message)
+        QMessageBox.information(
+            self,
+            "Spreadsheet task completed",
+            message,
+        )
+
+    def spreadsheet_task_failed(self, message):
+        self.spreadsheet_status.setText("Spreadsheet task failed")
+        self.spreadsheet_output.append("ERROR: " + message)
+        QMessageBox.warning(
+            self,
+            "Spreadsheet task failed",
+            message,
+        )
+
+    def spreadsheet_worker_finished(self):
+        self.spreadsheet_run_button.setEnabled(True)
+        self.spreadsheet_speed.setEnabled(True)
+        self.spreadsheet_duration.setEnabled(True)
+        self.set_session_controls_enabled(True)
+        self.spreadsheet_pause_button.setEnabled(False)
+        self.spreadsheet_resume_button.setEnabled(False)
+        self.spreadsheet_stop_button.setEnabled(False)
+        self.spreadsheet_worker = None
 
     def update_connection_status(self):
 
@@ -915,6 +1498,14 @@ class HighlanderWindow(QMainWindow):
             )
             return
 
+        if self.spreadsheet_worker and self.spreadsheet_worker.isRunning():
+            QMessageBox.information(
+                self,
+                "Spreadsheet task active",
+                "Wait for the spreadsheet task to finish first."
+            )
+            return
+
         if not self.project_path:
             QMessageBox.warning(
                 self,
@@ -1016,7 +1607,7 @@ class HighlanderWindow(QMainWindow):
         self.worker.log.connect(self.on_log)
 
         self.worker.status.connect(
-            self.agent_status.setText
+            self.on_status
         )
 
         self.worker.progress.connect(
@@ -1045,63 +1636,76 @@ class HighlanderWindow(QMainWindow):
 
         self.editor_info.append(message)
 
+    def on_status(self, message):
+
+        self.agent_status.setText(message)
+
+        if "Interrupted" in message or "Waiting" in message:
+            self.agent_status.setStyleSheet("color:#E0A34A;")
+            self.editor_info.append("INTERRUPTION: " + message)
+
+        elif "Paused" in message:
+            self.agent_status.setStyleSheet("color:#E0A34A;")
+
+        elif "coding" in message.lower():
+            self.agent_status.setStyleSheet("color:#20C985;")
+
+        elif "saved" in message.lower():
+            self.agent_status.setStyleSheet("color:#20C985;")
+            self.editor_info.append(message)
+
+
     def pause_session(self):
-
         if self.worker and self.worker.isRunning():
-
             self.worker.pause()
-
             self.pause_button.setEnabled(False)
             self.resume_button.setEnabled(True)
-
-            self.agent_status.setText(
-                "Paused — press RESUME when ready"
-            )
-
-            self.chat.append(
-                "HIGHLANDER: Session paused."
-            )
+            self.agent_status.setText("Pause requested")
+            self.chat.append("HIGHLANDER: Session paused.")
+        elif self.spreadsheet_worker and self.spreadsheet_worker.isRunning():
+            self.spreadsheet_worker.pause()
+            self.spreadsheet_pause_button.setEnabled(False)
+            self.spreadsheet_resume_button.setEnabled(True)
+            self.spreadsheet_status.setText("Spreadsheet paused")
+            self.spreadsheet_output.append("HIGHLANDER: Spreadsheet task paused.")
 
     def resume_session(self):
-
         if self.worker and self.worker.isRunning():
-
             self.worker.resume()
-
             self.pause_button.setEnabled(True)
             self.resume_button.setEnabled(False)
-
-            self.agent_status.setText(
-                "Resume requested — waiting for VS Code"
-            )
-
-            self.chat.append(
-                "HIGHLANDER: Session resumed."
-            )
+            self.agent_status.setText("Resume requested")
+            self.chat.append("HIGHLANDER: Session resumed.")
+        elif self.spreadsheet_worker and self.spreadsheet_worker.isRunning():
+            self.spreadsheet_worker.resume()
+            self.spreadsheet_pause_button.setEnabled(True)
+            self.spreadsheet_resume_button.setEnabled(False)
+            self.spreadsheet_status.setText("Resuming spreadsheet task...")
+            self.spreadsheet_output.append("HIGHLANDER: Spreadsheet task resumed.")
 
     def toggle_pause_session(self):
-
-        if not self.worker or not self.worker.isRunning():
+        if self.worker and self.worker.isRunning():
+            paused = self.worker.typer.paused
+        elif self.spreadsheet_worker and self.spreadsheet_worker.isRunning():
+            paused = self.spreadsheet_worker.typer.paused
+        else:
             return
-
-        if self.resume_button.isEnabled():
+        if paused:
             self.resume_session()
         else:
             self.pause_session()
 
     def stop_session(self):
-
         if self.worker and self.worker.isRunning():
-
             self.worker.stop()
-
             self.stop_button.setEnabled(False)
-
             self.agent_status.setText("Stopping...")
-
-            self.chat.append(
-                "HIGHLANDER: Stop requested."
-            )
+            self.chat.append("HIGHLANDER: Stop requested.")
+        elif self.spreadsheet_worker and self.spreadsheet_worker.isRunning():
+            self.spreadsheet_worker.stop()
+            self.spreadsheet_stop_button.setEnabled(False)
+            self.spreadsheet_status.setText("Stopping spreadsheet task...")
+            self.spreadsheet_output.append("HIGHLANDER: Stop requested.")
 
     def session_completed(self, message):
 
@@ -1153,17 +1757,34 @@ class HighlanderWindow(QMainWindow):
 
     def closeEvent(self, event):
 
-        if self.worker and self.worker.isRunning():
+        coding_running = self.worker and self.worker.isRunning()
+        spreadsheet_running = (
+            self.spreadsheet_worker and self.spreadsheet_worker.isRunning()
+        )
 
+        if coding_running or spreadsheet_running:
+            active_task = (
+                "spreadsheet task" if spreadsheet_running else "coding session"
+            )
             QMessageBox.warning(
                 self,
-                "Session active",
-                "Press STOP and wait for the coding session "
-                "to finish before closing Highlander."
+                "Task active",
+                f"Wait for the {active_task} to finish before closing Highlander."
             )
-
             event.ignore()
             return
+
+        if sys.platform == "win32":
+            if self.global_f8_registered:
+                ctypes.windll.user32.UnregisterHotKey(
+                    None,
+                    GlobalF8Filter.HOTKEY_ID,
+                )
+                self.global_f8_registered = False
+
+            app = QApplication.instance()
+            if app is not None:
+                app.removeNativeEventFilter(self.global_f8_filter)
 
         event.accept()
 
